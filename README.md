@@ -29,7 +29,7 @@ xattr -dr com.apple.quarantine /Applications/ClaudeStrip.app
 - **No settings, no window, no Dock icon.** It only lives in the Touch Bar.
 - **Starts at login** on its own (you'll see it under System Settings → General → Login Items).
 - **Only visible while Claude is running** (the Claude desktop app or Claude Code in the terminal) and the limits can be fetched. Otherwise the button disappears.
-- **Updates every minute**, after wake from sleep and when Claude starts or quits.
+- **Updates about once a minute** and after wake from sleep. If Anthropic's server asks it to slow down, it waits as long as requested and keeps showing the last numbers in the meantime.
 - **Follows your system language** (English and German).
 
 ClaudeStrip reads the login that Claude Code stores in your macOS keychain and asks `api.anthropic.com` for your current usage, the same numbers you see under *Settings → Usage* on claude.ai. The token never leaves your Mac except in that request, and nothing is stored.

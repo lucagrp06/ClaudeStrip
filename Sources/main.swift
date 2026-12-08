@@ -92,6 +92,19 @@ struct Limit {
 struct Usage {
     var session: Limit
     var week: Limit
+
+    /// The last numbers are kept in UserDefaults so the button can show them right after a restart.
+    func save(at date: Date) {
+        UserDefaults.standard.set([session.percent, session.resetsAt?.timeIntervalSince1970 ?? 0,
+                                   week.percent, week.resetsAt?.timeIntervalSince1970 ?? 0,
+                                   date.timeIntervalSince1970], forKey: "lastUsage")
+    }
+    static func load() -> (Usage, Date)? {
+        guard let a = UserDefaults.standard.array(forKey: "lastUsage") as? [Double], a.count == 5 else { return nil }
+        func d(_ t: Double) -> Date? { t > 0 ? Date(timeIntervalSince1970: t) : nil }
+        return (Usage(session: Limit(percent: a[0], resetsAt: d(a[1])), week: Limit(percent: a[2], resetsAt: d(a[3]))),
+                Date(timeIntervalSince1970: a[4]))
+    }
 }
 
 enum UsageAPI {
@@ -127,22 +140,35 @@ enum UsageAPI {
         return Limit(percent: pct, resetsAt: parseDate(o["resets_at"]))
     }
 
-    /// Calls back with nil if Claude isn't running or the limits can't be fetched.
-    static func fetch(completion: @escaping (Usage?) -> Void) {
+    enum Result {
+        case ok(Usage)
+        case rateLimited(retryAfter: TimeInterval)
+        case failed
+    }
+
+    static func fetch(completion: @escaping (Result) -> Void) {
         DispatchQueue.global(qos: .utility).async {
-            guard ClaudeProcess.isRunning(), let token = readToken() else { completion(nil); return }
+            guard let token = readToken() else { completion(.failed); return }
             var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
             req.timeoutInterval = 15
+            req.cachePolicy = .reloadIgnoringLocalCacheData
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
-            req.setValue("ClaudeStrip/1.0", forHTTPHeaderField: "User-Agent")
+            req.setValue("ClaudeStrip/1.1", forHTTPHeaderField: "User-Agent")
             URLSession.shared.dataTask(with: req) { data, resp, _ in
-                guard (resp as? HTTPURLResponse)?.statusCode == 200, let data,
+                let http = resp as? HTTPURLResponse
+                NSLog("ClaudeStrip: usage request -> HTTP %d (retry-after %@)", http?.statusCode ?? -1,
+                      http?.value(forHTTPHeaderField: "Retry-After") ?? "-")
+                if http?.statusCode == 429 {
+                    let wait = (http?.value(forHTTPHeaderField: "Retry-After")).flatMap(Double.init) ?? 120
+                    completion(.rateLimited(retryAfter: wait)); return
+                }
+                guard http?.statusCode == 200, let data,
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let s = parseLimit(json["five_hour"]), let w = parseLimit(json["seven_day"]) else {
-                    completion(nil); return
+                    completion(.failed); return
                 }
-                completion(Usage(session: s, week: w))
+                completion(.ok(Usage(session: s, week: w)))
             }.resume()
         }
     }
@@ -216,6 +242,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     private var visible = false
     private var didAutoOpen = false
     private var timer: Timer?
+    private var activity: NSObjectProtocol?
+    private var fetching = false
+    private var claudeRunning = false
+    private var rateLimited = false
+    private var nextFetch = Date.distantPast
+    private static let baseInterval: TimeInterval = 60
+    private static let maxInterval: TimeInterval = 300
+    private var interval = baseInterval
 
     func applicationDidFinishLaunching(_ note: Notification) {
         enableLaunchAtLogin()
@@ -236,13 +270,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         NSTouchBarItem.addSystemTray(trayItem)
         dfrSetControlStripPresence(Self.trayID, false)
 
-        refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.refresh() }
-        timer?.tolerance = 5
+        // Keep timers on schedule: without this, App Nap delays them for a windowless app.
+        activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
+                                                         reason: "Live Claude usage in the Touch Bar")
+        if let (u, date) = Usage.load(), Date().timeIntervalSince(date) < 30 * 60 {
+            usage = u
+            lastSuccess = date
+            trayButton.image = compactImage(u)
+        }
+        tick()
+        timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in self?.tick() }
+        timer?.tolerance = 2
         let nc = NSWorkspace.shared.notificationCenter
-        nc.addObserver(self, selector: #selector(refresh), name: NSWorkspace.didWakeNotification, object: nil)
-        nc.addObserver(self, selector: #selector(refresh), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
-        nc.addObserver(self, selector: #selector(refresh), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+        nc.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        nc.addObserver(self, selector: #selector(tick), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
+        nc.addObserver(self, selector: #selector(tick), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
     }
 
     /// Registers the app as a login item, once it lives outside a mounted disk image.
@@ -252,27 +294,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         if service.status != .enabled { try? service.register() }
     }
 
-    @objc func refresh() {
-        UsageAPI.fetch { [weak self] u in
-            DispatchQueue.main.async { self?.apply(u) }
+    @objc private func didWake() {
+        if !rateLimited { nextFetch = .distantPast }
+        tick()
+    }
+
+    /// Runs every few seconds: shows/hides the button and fetches when the next fetch is due.
+    @objc func tick() {
+        let running = ClaudeProcess.isRunning()
+        claudeRunning = running
+        updateVisibility()
+        if visible { updateDetailLabels() }   // keeps the reset countdown current
+        guard running, !fetching, Date() >= nextFetch else { return }
+        fetching = true
+        UsageAPI.fetch { [weak self] r in
+            DispatchQueue.main.async { self?.apply(r) }
         }
     }
 
-    private func apply(_ u: Usage?) {
-        if let u {
+    private func apply(_ r: UsageAPI.Result) {
+        fetching = false
+        switch r {
+        case .ok(let u):
             usage = u
             lastSuccess = Date()
-        } else if !ClaudeProcess.isRunning() || Date().timeIntervalSince(lastSuccess) > 5 * 60 {
-            // Claude closed, or limits unavailable for a while: hide the button.
-            usage = nil
+            u.save(at: lastSuccess)
+            rateLimited = false
+            interval = max(Self.baseInterval, interval * 0.75)   // slowly back to the normal pace
+            nextFetch = Date().addingTimeInterval(interval)
+        case .rateLimited(let wait):
+            // The server asked us to slow down: wait as long as it says and poll less often afterwards.
+            rateLimited = true
+            interval = min(Self.maxInterval, interval * 1.5)
+            nextFetch = Date().addingTimeInterval(max(wait, interval) + 2)
+        case .failed:
+            nextFetch = Date().addingTimeInterval(Self.baseInterval)
         }
-        // (A single failed request keeps the last values for a few minutes.)
-
+        // Without fresh numbers for half an hour, the old ones aren't useful anymore.
+        if Date().timeIntervalSince(lastSuccess) > 30 * 60 { usage = nil }
         if let usage {
             trayButton.image = compactImage(usage)
             updateDetailLabels()
         }
-        let shouldShow = usage != nil
+        updateVisibility()
+    }
+
+    private func updateVisibility() {
+        let shouldShow = usage != nil && claudeRunning
         if shouldShow != visible {
             visible = shouldShow
             if !shouldShow { detailBar.dismissSystemModal() }
@@ -302,7 +370,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
     @objc private func openDetails() {
         updateDetailLabels()
         detailBar.presentSystemModal(trayID: Self.trayID)
-        refresh()
     }
 
     func touchBar(_ touchBar: NSTouchBar, makeItemForIdentifier id: NSTouchBarItem.Identifier) -> NSTouchBarItem? {

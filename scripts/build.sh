@@ -2,7 +2,7 @@
 # Builds build/ClaudeStrip.app (Apple Silicon + Intel) and build/ClaudeStrip.dmg.
 set -e
 cd "$(dirname "$0")/.."
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-1.1.0}"
 APP=build/ClaudeStrip.app
 rm -rf build && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" build/tmp
 

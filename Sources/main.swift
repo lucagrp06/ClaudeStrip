@@ -108,13 +108,20 @@ struct Usage {
 }
 
 enum UsageAPI {
-    static func readToken() -> String? {
+    struct Credentials {
+        var token: String
+        var expiresAt: Date?
+        var isExpired: Bool { expiresAt.map { $0 < Date().addingTimeInterval(60) } ?? false }
+    }
+
+    /// Reads the login that Claude Code keeps in the keychain.
+    static func readCredentials() -> Credentials? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
         p.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
         let out = Pipe()
         p.standardOutput = out
-        p.standardError = Pipe()
+        p.standardError = FileHandle.nullDevice
         do { try p.run() } catch { return nil }
         let data = out.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
@@ -122,7 +129,48 @@ enum UsageAPI {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let oauth = json["claudeAiOauth"] as? [String: Any],
               let token = oauth["accessToken"] as? String else { return nil }
-        return token
+        let exp = (oauth["expiresAt"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) }
+        return Credentials(token: token, expiresAt: exp)
+    }
+
+    /// The Claude Code command line tool (standalone install or the copy inside the Claude app).
+    static func claudeBinary() -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var candidates = ["\(home)/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude",
+                          "\(home)/.claude/local/claude"]
+        let support = "\(home)/Library/Application Support/Claude"
+        if let dirs = try? FileManager.default.contentsOfDirectory(atPath: support) {
+            for d in dirs where d.hasPrefix("claude-code") {
+                if let subs = try? FileManager.default.contentsOfDirectory(atPath: "\(support)/\(d)") {
+                    candidates += subs.map { "\(support)/\(d)/\($0)/claude.app/Contents/MacOS/claude" }
+                }
+            }
+        }
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    private static var lastRefreshAttempt = Date.distantPast
+
+    /// Claude Code only renews its login when it is used. Its local `/usage` command renews
+    /// an expired login the proper way (and writes it back to the keychain) without
+    /// sending anything to the model. Runs at most every 10 minutes.
+    @discardableResult
+    static func refreshLogin() -> Bool {
+        guard Date().timeIntervalSince(lastRefreshAttempt) > 10 * 60, let bin = claudeBinary() else { return false }
+        lastRefreshAttempt = Date()
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: bin)
+        p.arguments = ["-p", "/usage"]
+        p.currentDirectoryURL = FileManager.default.temporaryDirectory
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return false }
+        let deadline = Date().addingTimeInterval(90)
+        while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.5) }
+        if p.isRunning { p.terminate(); return false }
+        NSLog("ClaudeStrip: renewed Claude Code login (exit %d)", p.terminationStatus)
+        return p.terminationStatus == 0
     }
 
     static func parseDate(_ s: Any?) -> Date? {
@@ -143,34 +191,50 @@ enum UsageAPI {
     enum Result {
         case ok(Usage)
         case rateLimited(retryAfter: TimeInterval)
+        case loginExpired
         case failed
     }
 
     static func fetch(completion: @escaping (Result) -> Void) {
         DispatchQueue.global(qos: .utility).async {
-            guard let token = readToken() else { completion(.failed); return }
-            var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
-            req.timeoutInterval = 15
-            req.cachePolicy = .reloadIgnoringLocalCacheData
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
-            req.setValue("ClaudeStrip/1.1", forHTTPHeaderField: "User-Agent")
-            URLSession.shared.dataTask(with: req) { data, resp, _ in
-                let http = resp as? HTTPURLResponse
-                NSLog("ClaudeStrip: usage request -> HTTP %d (retry-after %@)", http?.statusCode ?? -1,
-                      http?.value(forHTTPHeaderField: "Retry-After") ?? "-")
-                if http?.statusCode == 429 {
-                    let wait = (http?.value(forHTTPHeaderField: "Retry-After")).flatMap(Double.init) ?? 120
-                    completion(.rateLimited(retryAfter: wait)); return
-                }
-                guard http?.statusCode == 200, let data,
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let s = parseLimit(json["five_hour"]), let w = parseLimit(json["seven_day"]) else {
-                    completion(.failed); return
-                }
-                completion(.ok(Usage(session: s, week: w)))
-            }.resume()
+            guard var creds = readCredentials() else { completion(.failed); return }
+            if creds.isExpired {
+                refreshLogin()
+                guard let fresh = readCredentials(), !fresh.isExpired else { completion(.loginExpired); return }
+                creds = fresh
+            }
+            var status = 0
+            var result = request(token: creds.token, status: &status)
+            if status == 401, refreshLogin(), let fresh = readCredentials(), fresh.token != creds.token {
+                result = request(token: fresh.token, status: &status)
+            }
+            if status == 401 { result = .loginExpired }
+            completion(result)
         }
+    }
+
+    private static func request(token: String, status: inout Int) -> Result {
+        var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
+        req.timeoutInterval = 15
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+        req.setValue("ClaudeStrip/1.2", forHTTPHeaderField: "User-Agent")
+        var data: Data?, resp: URLResponse?
+        let done = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: req) { d, r, _ in data = d; resp = r; done.signal() }.resume()
+        done.wait()
+        let http = resp as? HTTPURLResponse
+        status = http?.statusCode ?? -1
+        NSLog("ClaudeStrip: usage request -> HTTP %d", status)
+        if status == 429 {
+            let wait = (http?.value(forHTTPHeaderField: "Retry-After")).flatMap(Double.init) ?? 120
+            return .rateLimited(retryAfter: wait)
+        }
+        guard status == 200, let data,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let s = parseLimit(json["five_hour"]), let w = parseLimit(json["seven_day"]) else { return .failed }
+        return .ok(Usage(session: s, week: w))
     }
 }
 
@@ -327,6 +391,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
             rateLimited = true
             interval = min(Self.maxInterval, interval * 1.5)
             nextFetch = Date().addingTimeInterval(max(wait, interval) + 2)
+        case .loginExpired:
+            // Don't keep knocking with an invalid login: that gets the app blocked for an hour.
+            nextFetch = Date().addingTimeInterval(10 * 60)
         case .failed:
             nextFetch = Date().addingTimeInterval(Self.baseInterval)
         }

@@ -32,13 +32,15 @@ xattr -dr com.apple.quarantine /Applications/ClaudeStrip.app
 - **Updates about once a minute** and after wake from sleep. If Anthropic's server asks it to slow down, it waits as long as requested and keeps showing the last numbers in the meantime.
 - **Follows your system language** (English and German).
 
-ClaudeStrip reads the login that Claude Code stores in your macOS keychain and asks `api.anthropic.com` for your current usage, the same numbers you see under *Settings → Usage* on claude.ai. The token never leaves your Mac except in that request, and nothing is stored.
+ClaudeStrip reads the login that Claude Code stores in your macOS keychain and asks `api.anthropic.com` for your current usage, the same numbers you see under *Settings → Usage* on claude.ai. The token never leaves your Mac except in that request. Only the last two percentages are remembered, so the button can show them right after a restart.
+
+Claude Code renews its login only while it is being used. When the login has expired, ClaudeStrip asks Claude Code to renew it by running `claude -p /usage`. That's a local command that doesn't send anything to the model and doesn't count against your limits. It runs at most every 10 minutes.
 
 ## Requirements
 
 - A Mac with a Touch Bar
 - macOS 13 Ventura or newer (Apple Silicon or Intel)
-- Claude Code signed in with a Claude Pro or Max account
+- Claude Code signed in with a Claude Pro or Max account (standalone install or the one inside the Claude app, found automatically)
 - *Show Control Strip* turned on in System Settings → Keyboard → Touch Bar Settings
 
 ## Uninstall
